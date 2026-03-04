@@ -7,11 +7,7 @@ preserves existing status for other types (e.g. auth_success).
 
 from __future__ import annotations
 
-import glob
-import json
 import os
-import shutil
-import subprocess
 import sys
 import time
 import uuid
@@ -19,50 +15,7 @@ import uuid
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from cmux import cmux, cmuxError
-
-
-def resolve_cmux_cli() -> str:
-    explicit = os.environ.get("CMUX_CLI_BIN") or os.environ.get("CMUX_CLI")
-    if explicit and os.path.exists(explicit) and os.access(explicit, os.X_OK):
-        return explicit
-
-    candidates: list[str] = []
-    candidates.extend(glob.glob(os.path.expanduser("~/Library/Developer/Xcode/DerivedData/*/Build/Products/Debug/cmux")))
-    candidates.extend(glob.glob("/tmp/cmux-*/Build/Products/Debug/cmux"))
-
-    candidates = [p for p in candidates if os.path.exists(p) and os.access(p, os.X_OK)]
-    if candidates:
-        candidates.sort(key=os.path.getmtime, reverse=True)
-        return candidates[0]
-
-    in_path = shutil.which("cmux")
-    if in_path:
-        return in_path
-
-    raise RuntimeError("Unable to find cmux CLI binary. Set CMUX_CLI_BIN.")
-
-
-def run_claude_hook(
-    cli_path: str,
-    socket_path: str,
-    subcommand: str,
-    payload: dict,
-    env: dict[str, str],
-) -> str:
-    proc = subprocess.run(
-        [cli_path, "--socket", socket_path, "claude-hook", subcommand],
-        input=json.dumps(payload),
-        text=True,
-        capture_output=True,
-        env=env,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"cmux claude-hook {subcommand} failed:\n"
-            f"exit={proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}"
-        )
-    return proc.stdout.strip()
+from claude_hook_helpers import resolve_cmux_cli, run_claude_hook
 
 
 def get_status(client: cmux, tab_id: str, key: str = "claude_code") -> str | None:
@@ -90,6 +43,12 @@ def wait_for_status(
             return status
         time.sleep(0.1)
     return get_status(client, tab_id)
+
+
+def assert_status(client: cmux, tab_id: str, expected: str, context: str) -> None:
+    status = wait_for_status(client, tab_id, expected)
+    if status != expected:
+        raise AssertionError(f"Expected '{expected}' {context}, got '{status}'")
 
 
 def fail(message: str) -> int:
@@ -122,98 +81,90 @@ def main() -> int:
 
             session_id = f"sess-{uuid.uuid4().hex}"
 
-            # 1) Start session -> should set "Running"
-            run_claude_hook(cli_path, client.socket_path, "session-start", {
-                "session_id": session_id,
-            }, hook_env)
-            status = wait_for_status(client, workspace_id, "Running")
-            if status != "Running":
-                return fail(f"Expected 'Running' after session-start, got '{status}'")
+            def hook(subcommand: str, payload: dict) -> str:
+                return run_claude_hook(cli_path, client.socket_path, subcommand, payload, hook_env)
+
+            def reset_to_running() -> None:
+                hook("prompt-submit", {"session_id": session_id})
+                assert_status(client, workspace_id, "Running", "after prompt-submit reset")
+
+            # 1) session-start -> "Running"
+            hook("session-start", {"session_id": session_id})
+            assert_status(client, workspace_id, "Running", "after session-start")
             print("  [ok] session-start sets Running")
 
-            # 2) Notification with permission_prompt -> should set "Needs input"
-            run_claude_hook(cli_path, client.socket_path, "notification", {
+            # 2) permission_prompt (snake_case) -> "Needs input"
+            hook("notification", {
                 "session_id": session_id,
                 "notification_type": "permission_prompt",
                 "message": "Claude needs permission to use Bash",
-            }, hook_env)
-            status = wait_for_status(client, workspace_id, "Needs")
-            if status != "Needs":
-                return fail(f"Expected 'Needs' (input) after permission_prompt, got '{status}'")
+            })
+            assert_status(client, workspace_id, "Needs", "after permission_prompt")
             print("  [ok] permission_prompt sets Needs input")
 
-            # 3) Reset to Running via prompt-submit
-            run_claude_hook(cli_path, client.socket_path, "prompt-submit", {
-                "session_id": session_id,
-            }, hook_env)
-            status = wait_for_status(client, workspace_id, "Running")
-            if status != "Running":
-                return fail(f"Expected 'Running' after prompt-submit, got '{status}'")
+            # 3) prompt-submit -> "Running"
+            reset_to_running()
             print("  [ok] prompt-submit resets to Running")
 
-            # 4) Notification with auth_success -> should NOT change status
-            run_claude_hook(cli_path, client.socket_path, "notification", {
+            # 4) auth_success -> preserves "Running"
+            hook("notification", {
                 "session_id": session_id,
                 "notification_type": "auth_success",
                 "message": "Authentication successful",
-            }, hook_env)
+            })
             time.sleep(0.5)
             status = get_status(client, workspace_id)
             if status != "Running":
                 return fail(f"Expected 'Running' preserved after auth_success, got '{status}'")
             print("  [ok] auth_success preserves Running status")
 
-            # 5) Notification with idle_prompt -> should set "Needs input"
-            run_claude_hook(cli_path, client.socket_path, "notification", {
+            # 5) idle_prompt (snake_case) -> "Needs input"
+            hook("notification", {
                 "session_id": session_id,
                 "notification_type": "idle_prompt",
                 "message": "Claude is waiting for your input",
-            }, hook_env)
-            status = wait_for_status(client, workspace_id, "Needs")
-            if status != "Needs":
-                return fail(f"Expected 'Needs' (input) after idle_prompt, got '{status}'")
+            })
+            assert_status(client, workspace_id, "Needs", "after idle_prompt")
             print("  [ok] idle_prompt sets Needs input")
 
-            # 6) Reset and test elicitation_dialog
-            run_claude_hook(cli_path, client.socket_path, "prompt-submit", {
+            # 6) elicitation_dialog (camelCase key) -> "Needs input"
+            reset_to_running()
+            hook("notification", {
                 "session_id": session_id,
-            }, hook_env)
-            wait_for_status(client, workspace_id, "Running")
-
-            run_claude_hook(cli_path, client.socket_path, "notification", {
-                "session_id": session_id,
-                "notification_type": "elicitation_dialog",
+                "notificationType": "elicitation_dialog",
                 "message": "Claude wants to ask you a question",
-            }, hook_env)
-            status = wait_for_status(client, workspace_id, "Needs")
-            if status != "Needs":
-                return fail(f"Expected 'Needs' (input) after elicitation_dialog, got '{status}'")
-            print("  [ok] elicitation_dialog sets Needs input")
+            })
+            assert_status(client, workspace_id, "Needs", "after elicitation_dialog (camelCase key)")
+            print("  [ok] elicitation_dialog via notificationType sets Needs input")
 
-            # 7) Notification with NO notification_type -> should set "Needs input" (backward compat)
-            run_claude_hook(cli_path, client.socket_path, "prompt-submit", {
+            # 7) auth_success (camelCase key) -> preserves "Running"
+            reset_to_running()
+            hook("notification", {
                 "session_id": session_id,
-            }, hook_env)
-            wait_for_status(client, workspace_id, "Running")
+                "notificationType": "auth_success",
+                "message": "Authentication successful",
+            })
+            time.sleep(0.5)
+            status = get_status(client, workspace_id)
+            if status != "Running":
+                return fail(f"Expected 'Running' preserved after auth_success (camelCase key), got '{status}'")
+            print("  [ok] auth_success via notificationType preserves Running status")
 
-            run_claude_hook(cli_path, client.socket_path, "notification", {
+            # 8) No notification_type -> "Needs input" (backward compat)
+            hook("notification", {
                 "session_id": session_id,
                 "message": "Some notification without type",
-            }, hook_env)
-            status = wait_for_status(client, workspace_id, "Needs")
-            if status != "Needs":
-                return fail(f"Expected 'Needs' (input) for untyped notification (backward compat), got '{status}'")
+            })
+            assert_status(client, workspace_id, "Needs", "for untyped notification (backward compat)")
             print("  [ok] untyped notification sets Needs input (backward compat)")
 
             # Cleanup
-            run_claude_hook(cli_path, client.socket_path, "stop", {
-                "session_id": session_id,
-            }, hook_env)
+            hook("stop", {"session_id": session_id})
 
         print("PASS: Claude hook notification_type filtering")
         return 0
 
-    except (cmuxError, RuntimeError) as exc:
+    except (cmuxError, RuntimeError, AssertionError) as exc:
         return fail(str(exc))
 
 
